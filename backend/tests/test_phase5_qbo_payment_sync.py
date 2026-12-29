@@ -859,6 +859,360 @@ class Phase5QBOPaymentTests(unittest.TestCase):
         self.assertEqual(sales_res.status_code, 200)
         self.assertIsInstance(sales_res.get_json(), list)
 
+    # ============================================================
+    # 17. APPROVAL, MULTIPLE INVOICES, VOIDED EXCLUSION & PAYMENT SYNC
+    # ============================================================
+    def test_17_approval_void_partial_and_full_payment_account_sync(self):
+        """17. Verify immediate account recalculation on approval, voiding, partial/full payment, and QBO sync."""
+        from uuid import uuid4
+
+        suffix = uuid4().hex[:6].upper()
+        cust_id = f"CUS-P5-L1-{suffix}"
+        acc_id = f"ACC-P5-L1-{suffix}"
+        qbo_cust_ref = f"QBO-C-{suffix}"
+        created_orders: List[str] = []
+
+        conn: Any = get_connection()
+        try:
+            conn.execute(
+                """
+                INSERT INTO customers (id, name, email, status, qbo_customer_id, qbo_realm_id)
+                VALUES (%s, %s, %s, 'Active', %s, %s)
+                """,
+                (cust_id, f"Ledger Customer {suffix}", f"ledger1_{suffix}@p5test.com", qbo_cust_ref, self.realm_id),
+            )
+            conn.execute(
+                """
+                INSERT INTO accounts (id, customer, customer_id, invoiced, paid, balance, status, credit_limit)
+                VALUES (%s, %s, %s, 0.00, 0.00, 0.00, 'Cleared', 50000.00)
+                """,
+                (acc_id, f"Ledger Customer {suffix}", cust_id),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        try:
+            # 1. Create first order (Pending) -> account remains 0.00
+            r1 = self.client.post(
+                "/api/orders",
+                headers=self.sales1_headers,
+                json={"customer_id": cust_id, "product_id": self.prod_id, "warehouse_id": "WH-001", "quantity": 12.5, "price": 10.00},
+            )
+            self.assertEqual(r1.status_code, 201, r1.get_json())
+            ord1_id = r1.get_json()["id"]
+            created_orders.append(ord1_id)
+
+            acc0 = self.client.get(f"/api/accounts/{acc_id}", headers=self.admin_headers).get_json()
+            self.assertEqual(acc0["invoiced"], 0.00)
+            self.assertEqual(acc0["balance"], 0.00)
+            self.assertEqual(acc0["status"], "Cleared")
+
+            # 2. Approve first order ($125.00) -> account immediately updates to 125.00
+            self.assertEqual(self.client.post(f"/api/orders/{ord1_id}/approve", headers=self.admin_headers).status_code, 200)
+            acc1 = self.client.get(f"/api/accounts/{acc_id}", headers=self.admin_headers).get_json()
+            self.assertEqual(acc1["invoiced"], 125.00)
+            self.assertEqual(acc1["paid"], 0.00)
+            self.assertEqual(acc1["balance"], 125.00)
+            self.assertEqual(acc1["status"], "Payment due")
+
+            # 3. Create & approve second order ($75.00) -> multiple invoices aggregate to 200.00
+            r2 = self.client.post(
+                "/api/orders",
+                headers=self.sales1_headers,
+                json={"customer_id": cust_id, "product_id": self.prod_id, "warehouse_id": "WH-001", "quantity": 7.5, "price": 10.00},
+            )
+            self.assertEqual(r2.status_code, 201)
+            ord2_id = r2.get_json()["id"]
+            created_orders.append(ord2_id)
+            self.assertEqual(self.client.post(f"/api/orders/{ord2_id}/approve", headers=self.admin_headers).status_code, 200)
+
+            acc2 = self.client.get(f"/api/accounts/{acc_id}", headers=self.admin_headers).get_json()
+            self.assertEqual(acc2["invoiced"], 200.00)
+            self.assertEqual(acc2["paid"], 0.00)
+            self.assertEqual(acc2["balance"], 200.00)
+            self.assertEqual(acc2["status"], "Payment due")
+
+            # Link QBO invoice ID on first invoice and apply partial QBO payment ($80.00)
+            qbo_inv1 = f"QBO-L1-{suffix}"
+            conn_w: Any = get_connection()
+            try:
+                conn_w.execute(
+                    "UPDATE invoices SET qbo_invoice_id = %s, qbo_realm_id = %s, qbo_sync_status = 'SYNCED' WHERE order_id = %s",
+                    (qbo_inv1, self.realm_id, ord1_id),
+                )
+                process_qbo_payment_record(
+                    conn_w,
+                    {
+                        "Id": f"QBO-PAY-PART-{suffix}",
+                        "SyncToken": "0",
+                        "TotalAmt": 80.00,
+                        "CustomerRef": {"value": qbo_cust_ref},
+                        "Line": [{"Amount": 80.00, "LinkedTxn": [{"TxnId": qbo_inv1, "TxnType": "Invoice"}]}],
+                    },
+                    realm_id=self.realm_id,
+                )
+                conn_w.commit()
+            finally:
+                conn_w.close()
+
+            acc3 = self.client.get(f"/api/accounts/{acc_id}", headers=self.admin_headers).get_json()
+            self.assertEqual(acc3["invoiced"], 200.00)
+            self.assertEqual(acc3["paid"], 80.00)
+            self.assertEqual(acc3["balance"], 120.00)
+            self.assertEqual(acc3["status"], "Payment due")
+
+            # 4. Cancel second order -> voids $75 invoice and excludes VOIDED invoice from totals
+            del_res = self.client.delete(
+                f"/api/orders/{ord2_id}",
+                headers=self.admin_headers,
+                json={"reason": "Void second order for account recalculation test"},
+            )
+            self.assertEqual(del_res.status_code, 200)
+
+            acc4 = self.client.get(f"/api/accounts/{acc_id}", headers=self.admin_headers).get_json()
+            self.assertEqual(acc4["invoiced"], 125.00)
+            self.assertEqual(acc4["paid"], 80.00)
+            self.assertEqual(acc4["balance"], 45.00)
+            self.assertEqual(acc4["status"], "Payment due")
+
+            # 5. Pay remaining $45.00 on first invoice -> fully paid & Cleared
+            conn_w2: Any = get_connection()
+            try:
+                process_qbo_payment_record(
+                    conn_w2,
+                    {
+                        "Id": f"QBO-PAY-FULL-{suffix}",
+                        "SyncToken": "0",
+                        "TotalAmt": 45.00,
+                        "CustomerRef": {"value": qbo_cust_ref},
+                        "Line": [{"Amount": 45.00, "LinkedTxn": [{"TxnId": qbo_inv1, "TxnType": "Invoice"}]}],
+                    },
+                    realm_id=self.realm_id,
+                )
+                conn_w2.commit()
+            finally:
+                conn_w2.close()
+
+            acc5 = self.client.get(f"/api/accounts/{acc_id}", headers=self.admin_headers).get_json()
+            self.assertEqual(acc5["invoiced"], 125.00)
+            self.assertEqual(acc5["paid"], 125.00)
+            self.assertEqual(acc5["balance"], 0.00)
+            self.assertEqual(acc5["status"], "Cleared")
+        finally:
+            self._cleanup_orders(created_orders)
+            c_clean: Any = get_connection()
+            try:
+                c_clean.execute("DELETE FROM payment_allocations WHERE qbo_payment_id = ANY(%s);", ([f"QBO-PAY-PART-{suffix}", f"QBO-PAY-FULL-{suffix}"],))
+                c_clean.execute("DELETE FROM payments WHERE qbo_payment_id = ANY(%s);", ([f"QBO-PAY-PART-{suffix}", f"QBO-PAY-FULL-{suffix}"],))
+                c_clean.execute("DELETE FROM accounts WHERE id = %s;", (acc_id,))
+                c_clean.execute("DELETE FROM customers WHERE id = %s;", (cust_id,))
+                c_clean.commit()
+            finally:
+                c_clean.close()
+
+    # ============================================================
+    # 18. VOIDING SINGLE INVOICE RESETS CLEAN ACCOUNT TO ZERO
+    # ============================================================
+    def test_18_voiding_only_invoice_resets_clean_account_to_zero(self):
+        """18. Verify voiding the sole invoice on a fresh account resets totals back to 0.00 Cleared."""
+        from uuid import uuid4
+
+        suffix = uuid4().hex[:6].upper()
+        cust_id = f"CUS-P5-L2-{suffix}"
+        acc_id = f"ACC-P5-L2-{suffix}"
+        created_orders: List[str] = []
+
+        conn: Any = get_connection()
+        try:
+            conn.execute("INSERT INTO customers (id, name, email, status) VALUES (%s, %s, %s, 'Active')", (cust_id, f"Clean Customer {suffix}", f"clean_{suffix}@p5test.com"))
+            conn.execute("INSERT INTO accounts (id, customer, customer_id, invoiced, paid, balance, status, credit_limit) VALUES (%s, %s, %s, 0.00, 0.00, 0.00, 'Cleared', 50000.00)", (acc_id, f"Clean Customer {suffix}", cust_id))
+            conn.commit()
+        finally:
+            conn.close()
+
+        try:
+            r = self.client.post("/api/orders", headers=self.sales1_headers, json={"customer_id": cust_id, "product_id": self.prod_id, "warehouse_id": "WH-001", "quantity": 15.0, "price": 10.00})
+            self.assertEqual(r.status_code, 201)
+            oid = r.get_json()["id"]
+            created_orders.append(oid)
+
+            self.assertEqual(self.client.post(f"/api/orders/{oid}/approve", headers=self.admin_headers).status_code, 200)
+            acc_mid = self.client.get(f"/api/accounts/{acc_id}", headers=self.admin_headers).get_json()
+            self.assertEqual(acc_mid["invoiced"], 150.00)
+            self.assertEqual(acc_mid["balance"], 150.00)
+            self.assertEqual(acc_mid["status"], "Payment due")
+
+            self.assertEqual(self.client.delete(f"/api/orders/{oid}", headers=self.admin_headers, json={"reason": "Void sole invoice"}).status_code, 200)
+            acc_end = self.client.get(f"/api/accounts/{acc_id}", headers=self.admin_headers).get_json()
+            self.assertEqual(acc_end["invoiced"], 0.00)
+            self.assertEqual(acc_end["paid"], 0.00)
+            self.assertEqual(acc_end["balance"], 0.00)
+            self.assertEqual(acc_end["status"], "Cleared")
+        finally:
+            self._cleanup_orders(created_orders)
+            c_clean: Any = get_connection()
+            try:
+                c_clean.execute("DELETE FROM accounts WHERE id = %s;", (acc_id,))
+                c_clean.execute("DELETE FROM customers WHERE id = %s;", (cust_id,))
+                c_clean.commit()
+            finally:
+                c_clean.close()
+
+    # ============================================================
+    # 19. PRESERVE LEGACY / PRE-SEEDED ACCOUNT BALANCES SAFELY
+    # ============================================================
+    def test_19_legacy_preseeded_account_balances_preserved(self):
+        """19. Verify historical pre-seeded invoiced/paid/balance values are preserved on approval, QBO payment, and void."""
+        from uuid import uuid4
+
+        suffix = uuid4().hex[:6].upper()
+        cust_id = f"CUS-P5-LEG-{suffix}"
+        acc_id = f"ACC-P5-LEG-{suffix}"
+        qbo_cust_ref = f"QBO-LEG-{suffix}"
+        created_orders: List[str] = []
+
+        conn: Any = get_connection()
+        try:
+            conn.execute(
+                "INSERT INTO customers (id, name, email, status, qbo_customer_id, qbo_realm_id) VALUES (%s, %s, %s, 'Active', %s, %s)",
+                (cust_id, f"Legacy Co {suffix}", f"leg_{suffix}@p5test.com", qbo_cust_ref, self.realm_id),
+            )
+            conn.execute(
+                "INSERT INTO accounts (id, customer, customer_id, invoiced, paid, balance, status, credit_limit) VALUES (%s, %s, %s, 3045.00, 0.00, 3045.00, 'Payment due', 30000.00)",
+                (acc_id, f"Legacy Co {suffix}", cust_id),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        try:
+            # Approve $100 order -> legacy 3045.00 preserved + 100.00 = 3145.00
+            r1 = self.client.post("/api/orders", headers=self.sales1_headers, json={"customer_id": cust_id, "product_id": self.prod_id, "warehouse_id": "WH-001", "quantity": 10.0, "price": 10.00})
+            self.assertEqual(r1.status_code, 201)
+            ord1 = r1.get_json()["id"]
+            created_orders.append(ord1)
+            self.assertEqual(self.client.post(f"/api/orders/{ord1}/approve", headers=self.admin_headers).status_code, 200)
+
+            acc1 = self.client.get(f"/api/accounts/{acc_id}", headers=self.admin_headers).get_json()
+            self.assertEqual(acc1["invoiced"], 3145.00)
+            self.assertEqual(acc1["paid"], 0.00)
+            self.assertEqual(acc1["balance"], 3145.00)
+            self.assertEqual(acc1["status"], "Payment due")
+
+            # Partial QBO payment $60 on the $100 invoice -> invoiced remains 3145.00, paid becomes 60.00, balance 3085.00
+            qbo_inv1 = f"QBO-LEG-INV1-{suffix}"
+            conn_w: Any = get_connection()
+            try:
+                conn_w.execute(
+                    "UPDATE invoices SET qbo_invoice_id = %s, qbo_realm_id = %s, qbo_sync_status = 'SYNCED' WHERE order_id = %s",
+                    (qbo_inv1, self.realm_id, ord1),
+                )
+                process_qbo_payment_record(
+                    conn_w,
+                    {
+                        "Id": f"QBO-LEG-PAY-{suffix}",
+                        "SyncToken": "0",
+                        "TotalAmt": 60.00,
+                        "CustomerRef": {"value": qbo_cust_ref},
+                        "Line": [{"Amount": 60.00, "LinkedTxn": [{"TxnId": qbo_inv1, "TxnType": "Invoice"}]}],
+                    },
+                    realm_id=self.realm_id,
+                )
+                conn_w.commit()
+            finally:
+                conn_w.close()
+
+            acc2 = self.client.get(f"/api/accounts/{acc_id}", headers=self.admin_headers).get_json()
+            self.assertEqual(acc2["invoiced"], 3145.00)
+            self.assertEqual(acc2["paid"], 60.00)
+            self.assertEqual(acc2["balance"], 3085.00)
+            self.assertEqual(acc2["status"], "Payment due")
+
+            # Approve a second unpaid order ($200) and then void it -> totals return cleanly to 3145.00 / 60.00 / 3085.00
+            r2 = self.client.post("/api/orders", headers=self.sales1_headers, json={"customer_id": cust_id, "product_id": self.prod_id, "warehouse_id": "WH-001", "quantity": 20.0, "price": 10.00})
+            self.assertEqual(r2.status_code, 201)
+            ord2 = r2.get_json()["id"]
+            created_orders.append(ord2)
+            self.assertEqual(self.client.post(f"/api/orders/{ord2}/approve", headers=self.admin_headers).status_code, 200)
+            acc3 = self.client.get(f"/api/accounts/{acc_id}", headers=self.admin_headers).get_json()
+            self.assertEqual(acc3["invoiced"], 3345.00)
+            self.assertEqual(acc3["balance"], 3285.00)
+
+            self.assertEqual(self.client.delete(f"/api/orders/{ord2}", headers=self.admin_headers, json={"reason": "Void extra order"}).status_code, 200)
+            acc4 = self.client.get(f"/api/accounts/{acc_id}", headers=self.admin_headers).get_json()
+            self.assertEqual(acc4["invoiced"], 3145.00)
+            self.assertEqual(acc4["paid"], 60.00)
+            self.assertEqual(acc4["balance"], 3085.00)
+            self.assertEqual(acc4["status"], "Payment due")
+        finally:
+            self._cleanup_orders(created_orders)
+            c_clean: Any = get_connection()
+            try:
+                c_clean.execute("DELETE FROM payment_allocations WHERE qbo_payment_id = %s;", (f"QBO-LEG-PAY-{suffix}",))
+                c_clean.execute("DELETE FROM payments WHERE qbo_payment_id = %s;", (f"QBO-LEG-PAY-{suffix}",))
+                c_clean.execute("DELETE FROM accounts WHERE id = %s;", (acc_id,))
+                c_clean.execute("DELETE FROM customers WHERE id = %s;", (cust_id,))
+                c_clean.commit()
+            finally:
+                c_clean.close()
+
+    # ============================================================
+    # 20. ATOMIC ROLLBACK WHEN ACCOUNT RECALCULATION FAILS
+    # ============================================================
+    def test_20_approval_rolls_back_atomically_on_account_recalc_failure(self):
+        """20. Verify invoice, inventory reservation, and order status roll back together if account recalc fails."""
+        from uuid import uuid4
+
+        suffix = uuid4().hex[:6].upper()
+        cust_id = f"CUS-P5-RB-{suffix}"
+        acc_id = f"ACC-P5-RB-{suffix}"
+        created_orders: List[str] = []
+
+        conn: Any = get_connection()
+        try:
+            conn.execute("INSERT INTO customers (id, name, email, status) VALUES (%s, %s, %s, 'Active')", (cust_id, f"Rollback Customer {suffix}", f"rb_{suffix}@p5test.com"))
+            conn.execute("INSERT INTO accounts (id, customer, customer_id, invoiced, paid, balance, status, credit_limit) VALUES (%s, %s, %s, 0.00, 0.00, 0.00, 'Cleared', 50000.00)", (acc_id, f"Rollback Customer {suffix}", cust_id))
+            inv_row: Any = conn.execute("SELECT reserved FROM inventory WHERE id = %s", (self.inv_id,)).fetchone()
+            start_reserved = float(inv_row["reserved"])
+            conn.commit()
+        finally:
+            conn.close()
+
+        try:
+            r = self.client.post("/api/orders", headers=self.sales1_headers, json={"customer_id": cust_id, "product_id": self.prod_id, "warehouse_id": "WH-001", "quantity": 10.0, "price": 10.00})
+            self.assertEqual(r.status_code, 201)
+            oid = r.get_json()["id"]
+            created_orders.append(oid)
+
+            with patch("app.services.order_workflow.recalculate_customer_account", side_effect=RuntimeError("Simulated account failure")):
+                app_res = self.client.post(f"/api/orders/{oid}/approve", headers=self.admin_headers)
+            self.assertEqual(app_res.status_code, 500)
+
+            conn_chk: Any = get_connection()
+            try:
+                ord_row: Any = conn_chk.execute("SELECT status, invoice_id FROM orders WHERE id = %s", (oid,)).fetchone()
+                inv_chk: Any = conn_chk.execute("SELECT reserved FROM inventory WHERE id = %s", (self.inv_id,)).fetchone()
+                inv_cnt: Any = conn_chk.execute("SELECT COUNT(*) AS c FROM invoices WHERE order_id = %s", (oid,)).fetchone()
+                acc_chk: Any = conn_chk.execute("SELECT invoiced, balance FROM accounts WHERE id = %s", (acc_id,)).fetchone()
+                self.assertEqual(ord_row["status"], "Pending")
+                self.assertIsNone(ord_row["invoice_id"])
+                self.assertAlmostEqual(float(inv_chk["reserved"]), start_reserved, places=2)
+                self.assertEqual(inv_cnt["c"], 0)
+                self.assertEqual(float(acc_chk["invoiced"]), 0.00)
+                self.assertEqual(float(acc_chk["balance"]), 0.00)
+            finally:
+                conn_chk.close()
+        finally:
+            self._cleanup_orders(created_orders)
+            c_clean: Any = get_connection()
+            try:
+                c_clean.execute("DELETE FROM accounts WHERE id = %s;", (acc_id,))
+                c_clean.execute("DELETE FROM customers WHERE id = %s;", (cust_id,))
+                c_clean.commit()
+            finally:
+                c_clean.close()
+
 
 if __name__ == "__main__":
     unittest.main()

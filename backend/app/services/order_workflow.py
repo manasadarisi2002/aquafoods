@@ -12,6 +12,7 @@ from typing import Any, Dict, Optional, Tuple
 from uuid import uuid4
 
 from ..schemas.orders import OrderValidationError, parse_order_values
+from .qbo_payment_sync import get_active_invoice_totals, recalculate_customer_account
 
 PENDING_ORDER_STATUSES = {"Pending", "Pending review"}
 
@@ -400,7 +401,8 @@ def approve_order_transaction(
             ),
         )
 
-        # Step 5: Create one local invoice
+        # Step 5: Create one local invoice and update customer account totals atomically
+        prev_inv_totals = get_active_invoice_totals(connection, order["customer_id"])
         account = connection.execute(
             "SELECT id FROM accounts WHERE customer_id = %s LIMIT 1",
             (order["customer_id"],),
@@ -450,6 +452,12 @@ def approve_order_transaction(
                 now,
             ),
         ).fetchone()
+
+        recalculate_customer_account(
+            connection,
+            order["customer_id"],
+            prev_inv_totals=prev_inv_totals,
+        )
 
         # Step 6: Update order status to Approved
         history = _parse_history(order.get("status_history"))
@@ -1092,11 +1100,22 @@ def delete_order_transaction(
                             ),
                         )
 
-            # Void invoices
+            # Void invoices and recalculate customer account totals atomically
+            prev_inv_totals = (
+                get_active_invoice_totals(connection, order["customer_id"])
+                if invoice_rows and order.get("customer_id")
+                else None
+            )
             connection.execute(
                 "UPDATE invoices SET status = 'VOIDED', updated_at = %s WHERE order_id = %s",
                 (now, order_id),
             )
+            if invoice_rows and order.get("customer_id"):
+                recalculate_customer_account(
+                    connection,
+                    order["customer_id"],
+                    prev_inv_totals=prev_inv_totals,
+                )
 
             # Cancel pending QuickBooks outbox sync jobs
             for inv in invoice_rows:

@@ -150,6 +150,34 @@ class Phase2OrderWorkflowTests(unittest.TestCase):
                     (order_ids,),
                 )
                 cur.execute('UPDATE orders SET invoice_id = NULL WHERE id = ANY(%s);', (order_ids,))
+                cur.execute(
+                    """
+                    UPDATE accounts a
+                    SET
+                        invoiced = GREATEST(0, a.invoiced - inv_sum.invoiced_sum),
+                        paid = GREATEST(0, a.paid - inv_sum.paid_sum),
+                        balance = GREATEST(
+                            0,
+                            GREATEST(0, a.invoiced - inv_sum.invoiced_sum) - GREATEST(0, a.paid - inv_sum.paid_sum)
+                        ),
+                        status = CASE
+                            WHEN GREATEST(0, GREATEST(0, a.invoiced - inv_sum.invoiced_sum) - GREATEST(0, a.paid - inv_sum.paid_sum)) <= 0 THEN 'Cleared'
+                            ELSE 'Payment due'
+                        END
+                    FROM (
+                        SELECT
+                            customer_id,
+                            COALESCE(SUM(total_amount), 0) AS invoiced_sum,
+                            COALESCE(SUM(paid_amount), 0) AS paid_sum
+                        FROM invoices
+                        WHERE order_id = ANY(%s)
+                          AND UPPER(COALESCE(status, 'OPEN')) <> 'VOIDED'
+                        GROUP BY customer_id
+                    ) inv_sum
+                    WHERE a.customer_id = inv_sum.customer_id;
+                    """,
+                    (order_ids,),
+                )
                 cur.execute('DELETE FROM invoices WHERE order_id = ANY(%s);', (order_ids,))
                 cur.execute('DELETE FROM inventory_movements WHERE order_id = ANY(%s);', (order_ids,))
                 cur.execute('DELETE FROM notifications WHERE order_id = ANY(%s);', (order_ids,))

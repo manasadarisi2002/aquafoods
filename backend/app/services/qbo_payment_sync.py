@@ -254,7 +254,7 @@ def recalculate_invoice_balances(
             (inv_id,),
         ).fetchone()
 
-        if not inv:
+        if not inv or str(inv.get("status") or "").upper() == "VOIDED":
             continue
 
         alloc_sum_row = connection.execute(
@@ -308,17 +308,50 @@ def recalculate_invoice_balances(
     return results
 
 
+def get_active_invoice_totals(
+    connection,
+    customer_id: str,
+) -> Tuple[int, Decimal, Decimal]:
+    """Return (active_count, total_invoiced, total_paid) excluding VOIDED invoices."""
+    clean_cust_id = str(customer_id or "").strip()
+    if not clean_cust_id:
+        return 0, Decimal("0.00"), Decimal("0.00")
+
+    inv_totals = connection.execute(
+        """
+        SELECT
+            COUNT(*) AS inv_count,
+            COALESCE(SUM(total_amount), 0) AS total_invoiced,
+            COALESCE(SUM(paid_amount), 0) AS total_paid
+        FROM invoices
+        WHERE customer_id = %s
+          AND UPPER(COALESCE(status, 'OPEN')) <> 'VOIDED'
+        """,
+        (clean_cust_id,),
+    ).fetchone()
+    if not inv_totals:
+        return 0, Decimal("0.00"), Decimal("0.00")
+
+    return (
+        int(inv_totals["inv_count"] or 0),
+        _to_decimal(inv_totals["total_invoiced"]).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP),
+        _to_decimal(inv_totals["total_paid"]).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP),
+    )
+
+
 def recalculate_customer_account(
     connection,
     customer_id: str,
+    prev_inv_totals: Optional[Tuple[int, Decimal, Decimal]] = None,
 ) -> Optional[Dict[str, Any]]:
     """
     Atomically recalculate a customer's account summary:
-      - invoiced: sum of total_amount of relevant customer invoices
-      - paid: confirmed allocated payments across customer invoices
+      - invoiced: sum of total_amount of non-VOIDED customer invoices (+ any legacy pre-seeded offset)
+      - paid: confirmed allocated payments across non-VOIDED invoices (+ any legacy pre-seeded offset)
       - balance: invoiced minus paid (never negative)
       - status: 'Cleared' if balance <= 0.00 else 'Payment due'
-    Does not calculate balances from unverified manual payment records.
+    Does not calculate balances from unverified manual payment records and preserves historical
+    pre-seeded account balances safely.
     """
     clean_cust_id = str(customer_id).strip()
     if not clean_cust_id:
@@ -350,30 +383,30 @@ def recalculate_customer_account(
         )
         account = connection.execute("SELECT * FROM accounts WHERE customer_id = %s FOR UPDATE", (clean_cust_id,)).fetchone()
 
-    # Calculate invoiced and paid strictly from confirmed invoices and active allocations
-    inv_totals = connection.execute(
-        """
-        SELECT
-            COUNT(*) AS inv_count,
-            COALESCE(SUM(total_amount), 0) AS total_invoiced,
-            COALESCE(SUM(paid_amount), 0) AS total_paid
-        FROM invoices
-        WHERE customer_id = %s
-        """,
-        (clean_cust_id,),
-    ).fetchone()
+    acct_invoiced = _to_decimal(account["invoiced"]).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    acct_paid = _to_decimal(account["paid"]).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
 
-    inv_count = int(inv_totals["inv_count"] or 0) if inv_totals else 0
+    # Calculate active (non-VOIDED) invoice totals strictly from confirmed invoices
+    inv_count, cur_invoiced, cur_paid = get_active_invoice_totals(connection, clean_cust_id)
 
-    if inv_count > 0:
-        invoiced = _to_decimal(inv_totals["total_invoiced"]).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-        paid = _to_decimal(inv_totals["total_paid"]).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-        balance = max(Decimal("0.00"), invoiced - paid)
+    if prev_inv_totals is not None:
+        _, prev_invoiced, prev_paid = prev_inv_totals
+        legacy_invoiced = max(Decimal("0.00"), (acct_invoiced - prev_invoiced).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+        legacy_paid = max(Decimal("0.00"), (acct_paid - prev_paid).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+        invoiced = (legacy_invoiced + cur_invoiced).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        paid = (legacy_paid + cur_paid).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        balance = max(Decimal("0.00"), (invoiced - paid).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+    elif inv_count > 0:
+        legacy_invoiced = max(Decimal("0.00"), (acct_invoiced - cur_invoiced).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+        legacy_paid = max(Decimal("0.00"), (acct_paid - cur_paid).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+        invoiced = (legacy_invoiced + cur_invoiced).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        paid = (legacy_paid + cur_paid).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        balance = max(Decimal("0.00"), (invoiced - paid).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
     else:
-        # If no local invoices exist for this customer yet, preserve existing figures
-        invoiced = _to_decimal(account["invoiced"]).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-        paid = _to_decimal(account["paid"]).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-        balance = max(Decimal("0.00"), invoiced - paid)
+        # If no active local invoices exist for this customer yet, preserve existing figures
+        invoiced = acct_invoiced
+        paid = acct_paid
+        balance = max(Decimal("0.00"), (invoiced - paid).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
 
     new_status = "Cleared" if balance <= Decimal("0.00") else "Payment due"
 
@@ -751,9 +784,10 @@ def process_qbo_payment_record(
             )
 
     # 6. Recalculate affected invoices and customer account
+    prev_inv_totals = get_active_invoice_totals(connection, customer_id) if customer_id else None
     recalc_invoices = recalculate_invoice_balances(connection, list(affected_invoice_ids))
     if customer_id:
-        recalculate_customer_account(connection, customer_id)
+        recalculate_customer_account(connection, customer_id, prev_inv_totals=prev_inv_totals)
 
     return {
         "status": action,
